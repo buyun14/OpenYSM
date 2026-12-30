@@ -1,0 +1,75 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.151' apply false
+}
+
+group = 'rip.ysm'
+version = '2.6.6.6-alpha.5+mc26.3'
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+// An installed, patched NeoForge client also provides an offline compile/test classpath.
+if (providers.gradleProperty('instance').isPresent()) {
+    def dir = file(providers.gradleProperty('instance').get())
+    def libs = new File(dir.parentFile.parentFile, 'libraries')
+    def profile = new groovy.json.JsonSlurper().parse(new File(dir, dir.name + '.json'))
+    def jars = profile.libraries.collect { it.downloads?.artifact?.path }
+            .findAll().collect { new File(libs, it) }.findAll { it.isFile() }
+    ['minecraft-client-patched', 'neoforge'].each { artifact ->
+        jars += fileTree(new File(libs, "net/neoforged/$artifact/26.3.0.119")).matching { include '*.jar' }.files
+    }
+    dependencies { implementation files(jars) }
+} else {
+    apply plugin: 'net.neoforged.moddev'
+    neoForge {
+        enable {
+            version = '26.3.0.119'
+            disableRecompilation = true
+        }
+        runs {
+            client { client() }
+            server { server() }
+        }
+        mods {
+            yes_steve_model { sourceSet(sourceSets.main) }
+        }
+    }
+    tasks.named('downloadAssets') {
+        javaExecutable.set(new File(System.getProperty('java.home'), 'bin/java' +
+            (System.getProperty('os.name').startsWith('Windows') ? '.exe' : '')).absolutePath)
+    }
+}
+
+sourceSets.main.java {
+    srcDir '../common/src/main/java'
+    include 'rip/ysm/client26/**'
+    include 'rip/ysm/sync26/**'
+    include 'com/elfmcys/yesstevemodel/resource/BedrockParser.java'
+    include 'com/elfmcys/yesstevemodel/resource/pojo/RawYsmModel.java'
+    include 'com/elfmcys/yesstevemodel/util/DigestUtil.java'
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('META-INF/neoforge.mods.toml') { expand version: project.version }
+    from('../common/src/main/resources/assets/yes_steve_model/builtin/default') {
+        into 'openysm/default'
+        include 'ysm.json', 'models/main.json', 'animations/main.animation.json', 'textures/default.png', 'textures/blue.png'
+    }
+    from('../LICENSE.txt')
+}
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+// Standalone smoke checks avoid a separate test framework in the offline build.
+tasks.register('modelChecks', JavaExec) {
+    dependsOn testClasses
+    workingDir layout.buildDirectory.get().asFile
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.client26.ModelChecks'
+    args layout.buildDirectory.get().asFile.absolutePath
+    if (providers.gradleProperty("preparedModels").isPresent()) {
+        args file(providers.gradleProperty("preparedModels").get()).absolutePath
+    }
+}
+tasks.named('test') { exclude '**/ModelChecks.class', '**/ModelChecks$*.class', '**/SyncChecks.class' }
+tasks.named('check') { dependsOn 'modelChecks' }

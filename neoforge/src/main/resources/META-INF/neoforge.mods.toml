@@ -1,0 +1,22 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT (code), CC0 (default model)"
+
+[[mods]]
+modId="yes_steve_model"
+version="${version}"
+displayName="OpenYSM (26.3)"
+authors="OpenYSM contributors"
+description="Local player models and optional multiplayer appearance sync for NeoForge 26.3."
+
+[[dependencies.yes_steve_model]]
+modId="neoforge"
+type="required"
+versionRange="[26.3.0.119,26.4)"
+side="BOTH"
+
+[[dependencies.yes_steve_model]]
+modId="minecraft"
+type="required"
+versionRange="[26.3]"
+side="BOTH"

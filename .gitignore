@@ -108,3 +108,13 @@ gradle-app.setting
 .gitsync.json
 
 tools/
+# Local NeoForge instances, model imports and test output
+/neoforge/logs/
+/neoforge/config/
+/neoforge/screenshots/
+/neoforge/saves/
+/neoforge/importer/__pycache__/
+*.ysm
+*.mxc
+*.oya
+*.oyc
