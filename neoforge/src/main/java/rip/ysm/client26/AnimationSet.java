@@ -26,7 +26,8 @@ final class AnimationSet {
     record Controller(String name, State initial, Map<String, State> states) {}
     record Form(String type, String title, int read, float step, float min, float max, Ref[] choices, int write) {}
 
-    final Map<String, Clip> main = new LinkedHashMap<>(), extra = new LinkedHashMap<>(), arm = new LinkedHashMap<>();
+    final Map<String, Clip> main = new LinkedHashMap<>(), extra = new LinkedHashMap<>(), arm = new LinkedHashMap<>(),
+            fpArm = new LinkedHashMap<>();
     final Map<String, String> menu = new LinkedHashMap<>();
     final Map<String, Controller> controllers = new TreeMap<>();
     final Map<String, Form> forms = new LinkedHashMap<>();
@@ -34,34 +35,46 @@ final class AnimationSet {
     final List<String> textures = new ArrayList<>();
     final Molang vm;
     final CompiledModel.Profile profile;
-    private final Map<String, Integer> indices = new HashMap<>();
+    private final Map<String, Integer> indices = new HashMap<>(), armIndices = new HashMap<>();
     private int remaining = 1_500_000;
     private int nameBudget = 8 << 20;
 
     static AnimationSet read(Path file, String key, List<ModelPack.Joint> joints, CompiledModel.Profile profile) throws IOException {
+        return read(file, key, joints, List.of(), profile);
+    }
+
+    static AnimationSet read(Path file, String key, List<ModelPack.Joint> joints, List<ModelPack.Joint> armJoints,
+                             CompiledModel.Profile profile) throws IOException {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 64L << 20)
             throw new IOException("无效的动画缓存");
         try (var raw = Files.newInputStream(file);
              var in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(raw, 65536)))) {
-            if (in.readInt() != 0x4f594101 || !key.equals(in.readUTF())) throw new IOException("动画缓存与模型不匹配");
-            AnimationSet set = new AnimationSet(in, joints, profile);
+            int magic = in.readInt();
+            if ((magic != 0x4f594101 && magic != 0x4f594102) || !key.equals(in.readUTF()))
+                throw new IOException("动画缓存与模型不匹配");
+            AnimationSet set = new AnimationSet(in, joints, armJoints, profile);
             if (in.read() != -1) throw new IOException("Unexpected data in animation cache");
             return set;
         }
     }
 
-    private AnimationSet(DataInputStream in, List<ModelPack.Joint> joints, CompiledModel.Profile profile) throws IOException {
+    private AnimationSet(DataInputStream in, List<ModelPack.Joint> joints, List<ModelPack.Joint> armJoints,
+                         CompiledModel.Profile profile) throws IOException {
         this.profile = profile;
         for (int i = 0; i < joints.size(); i++) indices.put(joints.get(i).bone().name, i);
+        if (armJoints.isEmpty()) armIndices.putAll(indices);
+        else for (int i = 0; i < armJoints.size(); i++) armIndices.put(armJoints.get(i).bone().name, i);
         for (int n = count(in, 4096); n > 0; n--) {
             String file = name(in), id = name(in);
+            boolean isFpArm = file.equals("fp_arm") || file.equals("fp.arm");
+            Map<String, Integer> targetIndices = isFpArm ? armIndices : indices;
             float duration = in.readFloat();
             if (!Float.isFinite(duration) || duration < 0) duration = 0;
             int loop = in.readInt();
             Scalar weight = scalar(in);
             Track[] tracks = new Track[count(in, 100_000)];
             for (int i = 0; i < tracks.length; i++) {
-                int index = indices.getOrDefault(name(in), -1);
+                int index = targetIndices.getOrDefault(name(in), -1);
                 tracks[i] = new Track(index, keys(in), keys(in), keys(in));
             }
             Event[] events = new Event[count(in, 100_000)];
@@ -71,6 +84,7 @@ final class AnimationSet {
                 case "main" -> main;
                 case "extra" -> extra;
                 case "arm" -> arm;
+                case "fp_arm", "fp.arm" -> fpArm;
                 default -> throw new IOException("未知的动画组");
             };
             map.put(id, new Clip(id, duration, loop, weight, tracks, events));

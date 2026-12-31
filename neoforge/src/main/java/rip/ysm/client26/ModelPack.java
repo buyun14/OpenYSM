@@ -11,7 +11,9 @@ import java.util.zip.ZipFile;
 import java.util.stream.Stream;
 
 record ModelPack(List<Joint> joints, float width, float height, Map<String, RawAnimation> clips,
-                 byte[] png, byte[] basePng, int textureSlot, int textureCount, boolean simpleCrouch, AnimationSet animations) {
+                 byte[] png, byte[] basePng, int textureSlot, int textureCount, boolean simpleCrouch,
+                 AnimationSet animations, List<Joint> armJoints, Map<String, RawAnimation> fpArmClips,
+                 boolean firstPersonArm, float firstPersonScale) {
     record Joint(RawBone bone, String role, int parent, List<RawFace> faces, Map<String, RawBoneAnimation> tracks) {}
 
     private interface Source {
@@ -53,7 +55,9 @@ record ModelPack(List<Joint> joints, float width, float height, Map<String, RawA
         if (!dir.startsWith(root.toRealPath())) throw new IOException("模型路径越界");
         if (Files.isDirectory(dir)) {
             return read(n -> {
-                Path file = dir.resolve(n).toRealPath();
+                Path candidate = dir.resolve(n);
+                if (Files.notExists(candidate, LinkOption.NOFOLLOW_LINKS)) return null;
+                Path file = candidate.toRealPath();
                 if (!file.startsWith(dir) || !Files.isRegularFile(file)) throw new IOException("无效文件 " + n);
                 return Files.newInputStream(file);
             }, texture);
@@ -91,12 +95,36 @@ record ModelPack(List<Joint> joints, float width, float height, Map<String, RawA
         validatePng(png);
 
         RawAnimationFile anim = new RawAnimationFile();
-        if (player.has("animation") && player.get("animation").isJsonObject() && player.getAsJsonObject("animation").has("main")) {
-            String path = player.getAsJsonObject("animation").get("main").getAsString();
+        JsonObject animObj = player.has("animation") && player.get("animation").isJsonObject()
+                ? player.getAsJsonObject("animation") : null;
+        if (animObj != null && animObj.has("main")) {
+            String path = animObj.get("main").getAsString();
             anim = BedrockParser.parseAnimations(source.read(path, 16));
         }
+        RawGeometry armGeo = null;
+        JsonObject modelObj = player.getAsJsonObject("model");
+        if (modelObj.has("arm") && modelObj.get("arm").isJsonPrimitive() && modelObj.get("arm").getAsJsonPrimitive().isString()) {
+            try {
+                armGeo = BedrockParser.parseGeometry(source.read(modelObj.get("arm").getAsString(), 12), 2);
+            } catch (FileNotFoundException ignored) {
+                // Optional first-person arm mesh.
+            }
+        }
+        RawAnimationFile fpArmAnim = new RawAnimationFile();
+        if (animObj != null) {
+            String fpKey = animObj.has("fp_arm") ? "fp_arm" : animObj.has("fp.arm") ? "fp.arm" : null;
+            if (fpKey != null && animObj.get(fpKey).isJsonPrimitive() && animObj.get(fpKey).getAsJsonPrimitive().isString()) {
+                try {
+                    fpArmAnim = BedrockParser.parseAnimations(source.read(animObj.get(fpKey).getAsString(), 16));
+                } catch (FileNotFoundException ignored) {
+                    // Optional first-person arm animations.
+                }
+            }
+        }
+        var armJoints = bakeOptional(armGeo, fpArmAnim, CompiledModel.Profile.DEFAULT, false);
         return new ModelPack(bake(geo, anim), scale(props, "width_scale"), scale(props, "height_scale"),
-                anim.animations, png, null, Math.max(texture, 1), names.size(), false, null);
+                anim.animations, png, null, Math.max(texture, 1), names.size(), false, null,
+                armJoints, fpArmAnim.animations, true, 1f);
     }
 
     static void validatePng(byte[] png) throws IOException {
@@ -122,6 +150,16 @@ record ModelPack(List<Joint> joints, float width, float height, Map<String, RawA
     }
 
     static List<Joint> bake(RawGeometry geo, RawAnimationFile anim, CompiledModel.Profile profile, boolean animated) throws IOException {
+        return bake(geo, anim, profile, animated, true);
+    }
+
+    static List<Joint> bakeOptional(RawGeometry geo, RawAnimationFile anim, CompiledModel.Profile profile, boolean animated) throws IOException {
+        if (geo == null || geo.bones.isEmpty()) return List.of();
+        return bake(geo, anim, profile, animated, false);
+    }
+
+    private static List<Joint> bake(RawGeometry geo, RawAnimationFile anim, CompiledModel.Profile profile,
+                                    boolean animated, boolean requireFaces) throws IOException {
         Map<String, RawBone> pending = new LinkedHashMap<>();
         Map<String, Integer> indices = new HashMap<>();
         Map<String, Map<String, RawBoneAnimation>> tracks = new HashMap<>();
@@ -153,7 +191,10 @@ record ModelPack(List<Joint> joints, float width, float height, Map<String, RawA
             }
             if (before == pending.size()) throw new IOException("骨骼存在循环或缺少父节点 " + pending.keySet().iterator().next());
         }
-        if (faces == 0) throw new IOException("主模型没有可渲染的面");
+        if (faces == 0) {
+            if (requireFaces) throw new IOException("主模型没有可渲染的面");
+            return List.of();
+        }
         return List.copyOf(result);
     }
 }

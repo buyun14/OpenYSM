@@ -53,7 +53,7 @@ processResources {
     filesMatching('META-INF/neoforge.mods.toml') { expand version: project.version }
     from('../common/src/main/resources/assets/yes_steve_model/builtin/default') {
         into 'openysm/default'
-        include 'ysm.json', 'models/main.json', 'animations/main.animation.json', 'textures/default.png', 'textures/blue.png'
+        include 'ysm.json', 'models/main.json', 'models/arm.json', 'animations/main.animation.json', 'animations/fp.arm.animation.json', 'textures/default.png', 'textures/blue.png'
     }
     from('../LICENSE.txt')
 }

@@ -60,16 +60,29 @@ record ModelCatalog(Map<String,String> keys, Map<String,String> names, Set<Strin
         var player = JsonParser.parseString(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
                 .getAsJsonObject().getAsJsonObject("files").getAsJsonObject("player");
         Set<Path> resources = new LinkedHashSet<>();
-        resources.add(resource(dir, player.getAsJsonObject("model").get("main").getAsString(), 12));
+        JsonObject modelObj = player.getAsJsonObject("model");
+        resources.add(resource(dir, modelObj.get("main").getAsString(), 12));
         JsonElement textures = player.get("texture");
         for (JsonElement entry : textures.isJsonArray() ? textures.getAsJsonArray().asList() : List.of(textures)) {
             var path = entry.isJsonObject() ? entry.getAsJsonObject().get("uv") : entry;
             resources.add(resource(dir, path.getAsString(), 32));
             if (resources.size() > 1025) throw new IOException("Too many textures");
         }
-        if (player.has("animation") && player.get("animation").isJsonObject()
-                && player.getAsJsonObject("animation").has("main"))
-            resources.add(resource(dir, player.getAsJsonObject("animation").get("main").getAsString(), 16));
+        JsonObject animObj = player.has("animation") && player.get("animation").isJsonObject()
+                ? player.getAsJsonObject("animation") : null;
+        if (animObj != null && animObj.has("main"))
+            resources.add(resource(dir, animObj.get("main").getAsString(), 16));
+        if (modelObj.has("arm") && modelObj.get("arm").isJsonPrimitive() && modelObj.get("arm").getAsJsonPrimitive().isString()) {
+            Path arm = optionalResource(dir, modelObj.get("arm").getAsString(), 12);
+            if (arm != null) resources.add(arm);
+        }
+        if (animObj != null) {
+            String fpKey = animObj.has("fp_arm") ? "fp_arm" : animObj.has("fp.arm") ? "fp.arm" : null;
+            if (fpKey != null && animObj.get(fpKey).isJsonPrimitive() && animObj.get(fpKey).getAsJsonPrimitive().isString()) {
+                Path fpAnim = optionalResource(dir, animObj.get(fpKey).getAsString(), 16);
+                if (fpAnim != null) resources.add(fpAnim);
+            }
+        }
         for (Path item : resources) {
             digest.update(java.nio.ByteBuffer.allocate(Long.BYTES).putLong(Files.size(item)).array());
             try (var stream = new DigestInputStream(Files.newInputStream(item), digest)) {
@@ -77,6 +90,17 @@ record ModelCatalog(Map<String,String> keys, Map<String,String> names, Set<Strin
             }
         }
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static Path optionalResource(Path dir, String key, int maxMiB) throws IOException {
+        if (key.isBlank() || key.contains(":") || key.contains("\\") || key.startsWith("/")
+                || Arrays.asList(key.split("/")).contains("..")) throw new IOException("Invalid asset path");
+        Path candidate = dir.resolve(key);
+        if (Files.notExists(candidate, LinkOption.NOFOLLOW_LINKS)) return null;
+        Path asset = candidate.toRealPath();
+        if (!asset.startsWith(dir) || !Files.isRegularFile(asset) || Files.size(asset) > ((long) maxMiB << 20))
+            throw new IOException("Invalid model asset");
+        return asset;
     }
 
     private static Path resource(Path dir, String key, int maxMiB) throws IOException {

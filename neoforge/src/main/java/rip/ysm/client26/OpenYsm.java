@@ -29,6 +29,9 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
+import net.neoforged.neoforge.client.event.RenderArmEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.neoforged.neoforge.client.event.RenderHandEvent;
 import net.neoforged.neoforge.client.event.RenderPlayerEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.slf4j.Logger;
@@ -54,9 +57,13 @@ public final class OpenYsm {
     private static final Identifier TEXTURE = Identifier.fromNamespaceAndPath("yes_steve_model", "local/avatar");
     private final ClientSync sync;
     private int revision;
-    private record Choice(String model, int texture) {}
+    private record Choice(String model, int texture, Boolean firstPersonArm) {
+        Choice(String model, int texture) { this(model, texture, null); }
+        boolean showFirstPersonArm() { return firstPersonArm == null || firstPersonArm; }
+    }
     private Choice selection = new Choice("default", 0);
     private Avatar avatar;
+    private boolean backgroundRendered;
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(
             Thread.ofPlatform().daemon().name("OpenYSM-model-loader").factory());
     private volatile long generation;
@@ -76,6 +83,9 @@ public final class OpenYsm {
         bus.addListener(this::login);
         bus.addListener(this::logout);
         bus.addListener(this::render);
+        bus.addListener(this::renderArm);
+        bus.addListener(this::renderHand);
+        bus.addListener((RenderFrameEvent.Pre e) -> backgroundRendered = false);
         bus.addListener((CalculateDetachedCameraDistanceEvent e) -> {
             var player = Minecraft.getInstance().player;
             if (avatar != null && player != null && e.isCameraFlipped() && e.getCamera().entity() == player)
@@ -93,6 +103,21 @@ public final class OpenYsm {
         } else if (sync.enabled() && mc.level.getEntity(id) instanceof AbstractClientPlayer player) {
             Avatar other = sync.avatar(player.getUUID());
             if (other != null) other.submit(event, player);
+        }
+    }
+
+    private void renderArm(RenderArmEvent event) {
+        var mc = Minecraft.getInstance();
+        if (selection.showFirstPersonArm() && avatar != null && mc.player != null)
+            avatar.submitArm(event, mc.player);
+    }
+
+    private void renderHand(RenderHandEvent event) {
+        var mc = Minecraft.getInstance();
+        if (!backgroundRendered && selection.showFirstPersonArm() && avatar != null && mc.player != null
+                && avatar.hasFirstPersonBackground()) {
+            backgroundRendered = true;
+            avatar.submitFirstPersonBackground(event, mc.player);
         }
     }
 
@@ -279,7 +304,7 @@ public final class OpenYsm {
             }
             if (slot == 0) return message("找不到该贴图，请按 Tab 查看候选项，或输入 1–" + textureCount + " 的序号");
         }
-        return select(new Choice(selection.model, slot), true);
+        return select(new Choice(selection.model, slot, selection.firstPersonArm), true);
     }
 
     private Map<String, String> actions() {
@@ -397,8 +422,19 @@ public final class OpenYsm {
         return message("当前模型 " + name + " = " + value);
     }
 
+    private int setFirstPersonArm(boolean enabled) {
+        remember(new Choice(selection.model, selection.texture, enabled), true);
+        return message("第一人称手臂已" + (enabled ? "开启" : "关闭") + handDetail());
+    }
+
+    private String handDetail() {
+        if (avatar == null) return "";
+        return avatar.hasDedicatedArm() ? "（当前模型含专用手臂）" : "（当前模型将回退主模型手臂）";
+    }
+
     private void tick(ClientTickEvent.Post e) {
         var mc = Minecraft.getInstance();
+        if (avatar != null && mc.player != null) avatar.advanceUnseen(mc.player);
         sync.tick(avatar, selection.model, revision);
         while (menu.consumeClick()) {
             if (mc.player != null && mc.gui.screen() == null) mc.gui.setScreen(new Selector());
@@ -540,13 +576,14 @@ public final class OpenYsm {
             heading = showActions ? "OpenYSM  ·  动作" : getTitle().getString();
             footer = showActions ? selection.model : "config/yes_steve_model/custom";
             boolean offerSync = !showActions && sync.available() && height >= 150;
-            int capacity = Math.max(1, rowLimit() - (offerSync ? 1 : 0));
+            boolean offerBottom = !showActions && height >= 150;
+            int capacity = Math.max(1, rowLimit() - (offerBottom ? 1 : 0));
             int rows = Math.min(entries.size(), capacity);
             pages = (entries.size() + rows - 1) / rows;
             page = Math.min(page, pages - 1);
             int w = Math.min(232, width - 12);
             int x = (width - w) / 2;
-            top = Math.max(0, (height - 102 - rows * 22 - (offerSync ? 23 : 0)) / 2);
+            top = Math.max(0, (height - 102 - rows * 22 - (offerBottom ? 23 : 0)) / 2);
             int y = top + 28;
             for (int i = 0; i < rows && page * rows + i < entries.size(); i++) {
                 String id = entries.get(page * rows + i);
@@ -555,7 +592,7 @@ public final class OpenYsm {
                 boolean current = shown != null && id.equals(showActions ? shown.playing() : selection.model);
                 String label = (option ? "设置  " : current ? "✓  " : "") + text;
                 button(label, x, y + i * 22, w, () -> {
-                    if (!showActions) choose(new Choice(id, 0));
+                    if (!showActions) choose(new Choice(id, 0, selection.firstPersonArm));
                     else if (shown == avatar && option) openOption(id);
                     else if (shown == avatar) {
                         onClose();
@@ -585,7 +622,8 @@ public final class OpenYsm {
             } else {
                 int actionsWidth = (w - 64) * 2 / 5;
                 var cycle = button((w < 215 ? "贴图 " : "下一张贴图 ") + (shown == null ? "–" : textureSlot + "/" + textureCount),
-                        x + 32, y, w - 66 - actionsWidth, () -> choose(new Choice(selection.model, textureSlot % textureCount + 1)));
+                        x + 32, y, w - 66 - actionsWidth,
+                        () -> choose(new Choice(selection.model, textureSlot % textureCount + 1, selection.firstPersonArm)));
                 cycle.active = shown != null && textureCount > 1;
                 if (shown != null && !shown.textureName(textureSlot).isEmpty()) {
                     String next = cycle.active ? "\n下一张 " + textureLabel(textureSlot % textureCount + 1) : "";
@@ -593,13 +631,25 @@ public final class OpenYsm {
                 }
                 button("动作 " + available.size(), x + w - 32 - actionsWidth, y, actionsWidth, this::toggleActions)
                         .active = !available.isEmpty();
-                button("恢复原版", x, y + 23, third, () -> choose(new Choice("", 0)));
+                button("恢复原版", x, y + 23, third, () -> choose(new Choice("", 0, selection.firstPersonArm)));
                 button("重新加载", x + third + 2, y + 23, w - 2 * third - 4, () -> choose(selection)).active = !selection.model.isEmpty();
-                if (offerSync) {
-                    button("本服同步  " + (sync.enabled() ? "开" : "关"), x, y + 46, w, () -> {
-                        message(sync.enable(!sync.enabled()));
-                        rebuildWidgets();
-                    }).setTooltip(Tooltip.create(Component.literal("仅与本服开启同步的玩家交换模型标识和显示状态\n双方需自行安装同一模型，设置按服务器保存")));
+                if (offerBottom) {
+                    if (offerSync) {
+                        int half = (w - 2) / 2;
+                        button("本服同步  " + (sync.enabled() ? "开" : "关"), x, y + 46, half, () -> {
+                            message(sync.enable(!sync.enabled()));
+                            rebuildWidgets();
+                        }).setTooltip(Tooltip.create(Component.literal("仅与本服开启同步的玩家交换模型标识和显示状态\n双方需自行安装同一模型，设置按服务器保存")));
+                        button("第一人称手  " + (selection.showFirstPersonArm() ? "开" : "关"), x + half + 2, y + 46, w - half - 2, () -> {
+                            setFirstPersonArm(!selection.showFirstPersonArm());
+                            rebuildWidgets();
+                        }).setTooltip(Tooltip.create(Component.literal("控制第一人称是否渲染自定义模型手臂\n无专用手臂模型时回退主模型手臂")));
+                    } else {
+                        button("第一人称手  " + (selection.showFirstPersonArm() ? "开" : "关"), x, y + 46, w, () -> {
+                            setFirstPersonArm(!selection.showFirstPersonArm());
+                            rebuildWidgets();
+                        }).setTooltip(Tooltip.create(Component.literal("控制第一人称是否渲染自定义模型手臂\n无专用手臂模型时回退主模型手臂")));
+                    }
                 }
             }
             button("完成", x + w - third, y + 23, third, this::onClose);
@@ -617,9 +667,12 @@ public final class OpenYsm {
 
     private void commands(RegisterClientCommandsEvent e) {
         e.getDispatcher().register(literal("openysm")
-                .executes(c -> message("menu | list | use <模型名> | texture <序号或原名> | reload | off\n"
+                .executes(c -> message("menu | list | use <模型名> | texture <序号或原名> | hand [on|off] | reload | off\n"
                         + "actions | play <动作名或 ID> | stop | reset | option <cfg编号> <值> | var <变量名> <值>\n"
                         + "sync [on|off|refresh]"))
+                .then(literal("hand").executes(c -> message("第一人称手臂当前为" + (selection.showFirstPersonArm() ? "开启" : "关闭") + handDetail()))
+                        .then(literal("on").executes(c -> setFirstPersonArm(true)))
+                        .then(literal("off").executes(c -> setFirstPersonArm(false))))
                 .then(literal("sync").executes(c -> message(sync.status()))
                         .then(literal("on").executes(c -> message(sync.enable(true))))
                         .then(literal("off").executes(c -> message(sync.enable(false))))
@@ -644,11 +697,11 @@ public final class OpenYsm {
                         .then(argument("value", FloatArgumentType.floatArg(-10000, 10000))
                                 .executes(c -> setVariable(StringArgumentType.getString(c, "name"),
                                         FloatArgumentType.getFloat(c, "value"))))))
-                .then(literal("off").executes(c -> select(new Choice("", 0), true)))
+                .then(literal("off").executes(c -> select(new Choice("", 0, selection.firstPersonArm), true)))
                 .then(literal("reload").executes(c -> select(selection, true)))
                 .then(literal("use").then(argument("model", StringArgumentType.greedyString())
                         .suggests((c, b) -> SharedSuggestionProvider.suggest(models(), b))
-                        .executes(c -> select(new Choice(StringArgumentType.getString(c, "model"), 0), true))))
+                        .executes(c -> select(new Choice(StringArgumentType.getString(c, "model"), 0, selection.firstPersonArm), true))))
                 .then(literal("texture")
                         .executes(c -> message(avatar == null ? "请先选择模型" : "当前贴图 " + textureLabel(textureSlot)))
                         .then(argument("slot", StringArgumentType.greedyString())

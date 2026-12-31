@@ -14,8 +14,9 @@ final class CompiledModel {
     record Profile(Set<String> hidden, Map<String, String> aliases, float scale, Set<Integer> patchTextures,
                    boolean simpleCrouch, Map<String, Float> initialVariables,
                    Map<String, Map<String, Float>> actionVariables, Set<String> animationHidden,
-                   Map<String, Float> frontCamera) {
-        static final Profile DEFAULT = new Profile(Set.of(), Map.of(), 1, Set.of(), false, Map.of(), Map.of(), Set.of(), Map.of());
+                   Map<String, Float> frontCamera, boolean firstPersonArm, float firstPersonScale) {
+        static final Profile DEFAULT = new Profile(Set.of(), Map.of(), 1, Set.of(), false, Map.of(), Map.of(),
+                Set.of(), Map.of(), true, 1f);
 
         private static Map<String, Float> variables(JsonObject json) throws IOException {
             if (json == null) return Map.of();
@@ -66,9 +67,12 @@ final class CompiledModel {
                         if (!(distance >= 4 && distance <= 16)) throw new IOException("正面镜头距离应为 4 到 16 格");
                         distances.put(entry.getKey(), distance);
                     }
+                boolean firstPersonArm = !json.has("firstPersonArm") || json.get("firstPersonArm").getAsBoolean();
+                float firstPersonScale = json.has("firstPersonScale") ? json.get("firstPersonScale").getAsFloat() : 1f;
+                if (!(firstPersonScale > 0 && firstPersonScale <= 4)) throw new IOException("第一人称手臂比例超出范围");
                 return new Profile(Set.copyOf(hidden), Map.copyOf(aliases), scale, Set.copyOf(patches), simpleCrouch,
                         variables(json.getAsJsonObject("initialVariables")), Map.copyOf(binds), Set.copyOf(animationHidden),
-                        Map.copyOf(distances));
+                        Map.copyOf(distances), firstPersonArm, firstPersonScale);
             } catch (RuntimeException bad) {
                 throw new IOException("无法读取模型显示配置 " + file.getFileName(), bad);
             }
@@ -101,6 +105,9 @@ final class CompiledModel {
                 && Files.isRegularFile(folder.resolve(key + ".oyc"), LinkOption.NOFOLLOW_LINKS);
     }
 
+    private static final int OYC_V1 = 0x4f594301;
+    private static final int OYC_V2 = 0x4f594302;
+
     static ModelPack load(Path file, int slot) throws IOException {
         String key = contentKey(file);
         Path folder = file.getParent().resolveSibling("compiled");
@@ -109,17 +116,17 @@ final class CompiledModel {
             throw new FileNotFoundException("缺少对应的 .oyc，请同时复制 compiled 目录或重新导入");
         try (var raw = Files.newInputStream(cache);
              var in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(raw, 65536)))) {
-            if (in.readInt() != 0x4f594301 || !key.equals(in.readUTF())) throw new IOException("缓存版本或模型不匹配");
-            ModelPack result = new CompiledModel(in).read(slot, Profile.read(folder.resolve(key + ".json")),
+            int magic = in.readInt();
+            if ((magic != OYC_V1 && magic != OYC_V2) || !key.equals(in.readUTF()))
+                throw new IOException("缓存版本或模型不匹配");
+            ModelPack result = new CompiledModel(in).read(magic == OYC_V2, slot, Profile.read(folder.resolve(key + ".json")),
                     folder.resolve(key + ".oya"), key);
             if (in.read() != -1) throw new IOException("Unexpected bytes after model");
             return result;
         }
     }
 
-    private ModelPack read(int slot, Profile profile, Path actions, String key) throws IOException {
-        float width = number(), height = number();
-        if (Math.min(width, height) <= 0 || Math.max(width, height) > 16) throw new IOException("无效的模型尺寸");
+    private RawGeometry readGeometry() throws IOException {
         RawGeometry geo = new RawGeometry();
         for (int n = count(8192); n > 0; n--) {
             RawBone bone = new RawBone();
@@ -145,6 +152,13 @@ final class CompiledModel {
             }
             geo.bones.add(bone);
         }
+        return geo;
+    }
+
+    private ModelPack read(boolean hasArmSection, int slot, Profile profile, Path actions, String key) throws IOException {
+        float width = number(), height = number();
+        if (Math.min(width, height) <= 0 || Math.max(width, height) > 16) throw new IOException("无效的模型尺寸");
+        RawGeometry geo = readGeometry();
         RawAnimationFile clips = new RawAnimationFile();
         for (int n = count(32); n > 0; n--) {
             RawAnimation clip = new RawAnimation();
@@ -179,12 +193,16 @@ final class CompiledModel {
                 else basePng = data;
             } else in.skipNBytes(size);
         }
+        RawGeometry armGeo = hasArmSection ? readGeometry() : null;
         boolean animated = !Files.notExists(actions, LinkOption.NOFOLLOW_LINKS);
         // Hidden props are still needed by the authored timelines. Keep their joints for dynamic visibility.
         var joints = ModelPack.bake(geo, clips, profile, animated);
-        var set = animated ? AnimationSet.read(actions, key, joints, profile) : null;
+        var armJoints = armGeo == null ? List.<ModelPack.Joint>of()
+                : ModelPack.bakeOptional(armGeo, new RawAnimationFile(), profile, animated);
+        var set = animated ? AnimationSet.read(actions, key, joints, armJoints, profile) : null;
         return new ModelPack(joints, width * profile.scale(), height * profile.scale(),
-                clips.animations, png, basePng, slot, textures, profile.simpleCrouch(), set);
+                clips.animations, png, basePng, slot, textures, profile.simpleCrouch(), set,
+                armJoints, Map.of(), profile.firstPersonArm(), profile.firstPersonScale());
     }
 
     private void channel(List<RawKeyframe> frames) throws IOException {

@@ -15,7 +15,8 @@ final class Molang {
     private final Expr[] programs;
     private final Map<String, Object> values = new HashMap<>(), locals = new HashMap<>();
     private final Map<String, Spring> springs = new HashMap<>();
-    private final Map<String, Bone> bones = new HashMap<>();
+    private final Map<String, Bone> bones = new HashMap<>(), armBones = new HashMap<>();
+    private boolean usingArmBones;
 
     // The three vector views alias the current pose. No per-frame export of thousands of bones.
     private record Bone(Vector rotation, Vector position, Vector scale) {}
@@ -38,6 +39,13 @@ final class Molang {
         bones.put(name, new Bone(new Vector(pose, 0, rotation), new Vector(pose, 3, null),
                 new Vector(pose, 6, null)));
     }
+
+    void bindArmBone(String name, float[] pose, float[] rotation) {
+        armBones.put(name, new Bone(new Vector(pose, 0, rotation), new Vector(pose, 3, null),
+                new Vector(pose, 6, null)));
+    }
+
+    void useArmBones(boolean arm) { usingArmBones = arm; }
     private long frame;
     private final Random random = new Random();
     private int budget, steps;
@@ -290,7 +298,7 @@ final class Molang {
         return switch (name) {
             case "ysm.second_order", "ysm.first_order" -> filter(name, args);
             case "ysm.bone_rot", "ysm.bone_scale", "ysm.bone_pos" -> {
-                Bone bone = args[0] instanceof String key ? bones.get(key) : null;
+                Bone bone = args[0] instanceof String key ? (usingArmBones ? armBones : bones).get(key) : null;
                 if (bone == null) yield null;
                 yield switch (name) {
                     case "ysm.bone_rot" -> bone.rotation();

@@ -6,20 +6,24 @@ import rip.ysm.sync26.ModelState;
 
 /** Mutable state belongs to one avatar. No animation programs are run by the file loader. */
 final class Animator {
+    private static final String[] ARMOR_SLOTS = {"head", "chest", "legs", "feet"};
     private final AnimationSet set;
     final Molang vm;
-    private final List<Machine> machines = new ArrayList<>();
-    private final Set<String> linked = new HashSet<>();
-    private final List<Clip> pre = new ArrayList<>(), post = new ArrayList<>();
+    private final List<Machine> machines = new ArrayList<>(), fpMachines = new ArrayList<>();
+    private final Set<String> linked = new HashSet<>(), fpLinked = new HashSet<>();
+    private final List<Clip> pre = new ArrayList<>(), post = new ArrayList<>(), fpParallel = new ArrayList<>();
+    @SuppressWarnings("unchecked")
+    private final List<String>[] fpArmorTags = new List[4];
     private final ItemLayer mainHand = new ItemLayer(), offHand = new ItemLayer(), useHand = new ItemLayer();
-    private final float[][] pose;
-    private float[] transitionPose;
-    private final boolean[] hidden, rotated;
+    private final ItemLayer[] fpArmor = {new ItemLayer(), new ItemLayer(), new ItemLayer(), new ItemLayer()};
+    private final float[][] pose, armPose;
+    private float[] transitionPose, fpTransitionPose;
+    private final boolean[] hidden, rotated, armHidden, armRotated;
     private final String texture;
     private final Map<String, Float> selections = new LinkedHashMap<>();
     private Clip action, primary, swing;
-    private float elapsed, last = -1, dt, actionTime, primaryTime, swingTime;
-    private boolean fresh = true, starting, swinging;
+    private float elapsed, last = -1, dt, actionTime, primaryTime, swingTime, fpElapsed, fpLast = -1, fpDt;
+    private boolean fresh = true, fpFresh = true, initDone, starting, swinging;
     private int work;
     private String locomotion = "";
     private final List<String> sharedNames, actionNames;
@@ -42,14 +46,34 @@ final class Animator {
             hidden[i] = set.profile.animationHidden().contains(name);
             vm.bindBone(name, pose[i], pack.joints().get(i).bone().rotation);
         }
+        armPose = new float[pack.armJoints().size()][9];
+        armHidden = new boolean[armPose.length];
+        armRotated = new boolean[armPose.length];
+        for (int i = 0; i < armPose.length; i++) {
+            String name = pack.armJoints().get(i).bone().name;
+            armHidden[i] = set.profile.animationHidden().contains(name);
+            vm.bindArmBone(name, armPose[i], pack.armJoints().get(i).bone().rotation);
+        }
+        for (int i = 0; i < 4; i++) fpArmorTags[i] = new ArrayList<>();
+        for (String id : set.fpArm.keySet()) {
+            for (int slot = 0; slot < 4; slot++) {
+                String prefix = ARMOR_SLOTS[slot] + "#";
+                if (id.startsWith(prefix)) fpArmorTags[slot].add(id.substring(prefix.length()));
+            }
+        }
         for (var controller : set.controllers.values()) {
-            machines.add(new Machine(controller));
+            boolean firstPerson = controller.name().startsWith("fp.arm.");
+            (firstPerson ? fpMachines : machines).add(new Machine(controller, firstPerson));
+            var target = firstPerson ? fpLinked : linked;
             for (var state : controller.states().values())
-                for (var ref : state.animations()) linked.add(ref.name());
+                for (var ref : state.animations()) target.add(ref.name());
         }
         for (int i = 0; i < 8; i++) {
             parallel(pre, "pre_parallel", i);
             parallel(post, "parallel", i);
+            Clip fp = set.fpArm.get("parallel" + i);
+            if (fp != null && fp.usable() && !fpLinked.contains(fp.name())
+                    && !set.controllers.containsKey("fp.arm.parallel_" + i)) fpParallel.add(fp);
         }
     }
 
@@ -61,6 +85,11 @@ final class Animator {
 
     float[] pose(int i) { return pose[i]; }
     boolean rotated(int i) { return rotated[i]; }
+    float[] armPose(int i) { return armPose[i]; }
+    boolean armRotated(int i) { return armRotated[i]; }
+    boolean hasFirstPersonAnimation() {
+        return !fpMachines.isEmpty() || !fpParallel.isEmpty() || !set.fpArm.isEmpty();
+    }
     boolean hasCrouchPose() {
         return (locomotion.equals("sneak") || locomotion.equals("sneaking")) && primary != null
                 && primary.name().equals(locomotion) && primary.tracks().length > 0;
@@ -110,10 +139,19 @@ final class Animator {
         primary = swing = null;
         elapsed = 0;
         last = -1;
+        dt = 0;
+        fpElapsed = 0;
+        fpLast = -1;
+        fpDt = 0;
+        fpTransitionPose = null;
         swinging = false;
         fresh = true;
+        fpFresh = true;
+        initDone = false;
         pending = applied = null;
         for (Machine machine : machines) machine.reset();
+        for (Machine machine : fpMachines) machine.reset();
+        for (ItemLayer layer : fpArmor) layer.reset();
     }
 
     float value(String id) {
@@ -221,6 +259,21 @@ final class Animator {
         return true;
     }
 
+    boolean beginFirstPerson(float now) {
+        if (fpLast == now) return false;
+        fpDt = fpLast < 0 ? 0 : Math.clamp(now - fpLast, 0f, .25f);
+        fpLast = now;
+        fpElapsed += fpDt;
+        if (last != now) {
+            vm.beginFrame();
+            vm.set("q.delta_time", fpDt);
+            vm.set("q.life_time", now);
+            vm.text("ysm.texture_name", texture);
+        }
+        work = 100_000;
+        return true;
+    }
+
     private void run(int[] ids) {
         for (int id : ids) {
             if (--work < 0) break;
@@ -233,13 +286,81 @@ final class Animator {
             if (machine.slot.startsWith(prefix)) machine.advance();
     }
 
+    private void fpLayers(String prefix) {
+        for (var machine : fpMachines)
+            if (machine.slot.startsWith(prefix)) machine.advance();
+    }
+
+    private Machine fpController(String slot) {
+        for (var machine : fpMachines)
+            if (machine.slot.equals(slot)) return machine;
+        return null;
+    }
+
+    void animateFirstPerson(String headItem, String chestItem, String legsItem, String feetItem) {
+        animateFirstPerson(new String[]{headItem, chestItem, legsItem, feetItem}, null);
+    }
+
+    void animateFirstPerson(String[] armorItems, java.util.function.BiPredicate<Integer, String> hasTag) {
+        Arrays.fill(armRotated, false);
+        for (int i = 0; i < armPose.length; i++) {
+            Arrays.fill(armPose[i], 0);
+            if (!armHidden[i]) armPose[i][6] = armPose[i][7] = armPose[i][8] = 1;
+        }
+        if (!initDone) {
+            run(set.init);
+            initDone = true;
+        }
+        vm.useArmBones(true);
+        try {
+            float prev = fpFresh ? -1 : fpElapsed - fpDt;
+            fpLayers("misc");
+            for (Clip clip : fpParallel)
+                layer(clip, fpElapsed, prev, 1, true, armPose, armRotated, armHidden);
+            fpLayers("parallel");
+            for (int slot = 0; slot < 4; slot++) {
+                Machine controller = fpController("armor_" + ARMOR_SLOTS[slot]);
+                if (controller != null) {
+                    controller.advance();
+                    continue;
+                }
+                String item = armorItems != null && slot < armorItems.length && armorItems[slot] != null
+                        ? armorItems[slot] : "";
+                fpArmor[slot].apply(armorClip(slot, item, hasTag), fpFresh, fpDt, true);
+            }
+        } finally {
+            vm.useArmBones(false);
+        }
+        fpFresh = false;
+    }
+
+    private Clip armorClip(int slot, String item, java.util.function.BiPredicate<Integer, String> hasTag) {
+        if (item.isEmpty()) return null;
+        String name = ARMOR_SLOTS[slot];
+        Clip clip = set.fpArm.get(name + "$" + item);
+        if (clip != null && clip.usable()) return clip;
+        if (hasTag != null) {
+            for (String tag : fpArmorTags[slot]) {
+                if (hasTag.test(slot, tag)) {
+                    clip = set.fpArm.get(name + "#" + tag);
+                    if (clip != null && clip.usable()) return clip;
+                }
+            }
+        }
+        clip = set.fpArm.get(name + ":default");
+        return clip != null && clip.usable() ? clip : null;
+    }
+
     void animate(String movement, String mainItem, String offItem, boolean attacking, boolean using) {
         Arrays.fill(rotated, false);
         for (int i = 0; i < pose.length; i++) {
             Arrays.fill(pose[i], 0);
             if (!hidden[i]) pose[i][6] = pose[i][7] = pose[i][8] = 1;
         }
-        if (fresh) run(set.init);
+        if (!initDone) {
+            run(set.init);
+            initDone = true;
+        }
         boolean seek = pending != null && restore(pending);
         if (!locomotion.equals(movement)) {
             vm.set("ctrl." + locomotion, 0);
@@ -310,12 +431,20 @@ final class Animator {
     private final class ItemLayer {
         private Clip current;
         private float time;
+        void reset() {
+            current = null;
+            time = 0;
+        }
         void apply(Clip clip) {
-            float previous = clip != current || fresh ? -1 : time;
+            apply(clip, fresh, dt, false);
+        }
+        void apply(Clip clip, boolean isFresh, float delta, boolean firstPerson) {
+            float previous = clip != current || isFresh ? -1 : time;
             current = clip;
             if (clip == null) return;
-            time = previous < 0 ? 0 : previous + dt;
-            layer(clip, time, previous, 1);
+            time = previous < 0 ? 0 : previous + delta;
+            if (firstPerson) layer(clip, time, previous, 1, false, armPose, armRotated, armHidden);
+            else layer(clip, time, previous, 1);
         }
     }
 
@@ -361,29 +490,39 @@ final class Animator {
         return clip != null ? clip : set.extra.get(id);
     }
 
+    private Clip resolveFp(String id) {
+        Clip clip = set.fpArm.get(id);
+        return clip != null && clip.usable() ? clip : null;
+    }
+
     private final class Machine {
         final String slot;
         final Controller controller;
+        final boolean firstPerson;
         State state, previous;
         float age, oldAge;
-        Machine(Controller controller) {
+        Machine(Controller controller, boolean firstPerson) {
             this.controller = controller;
-            slot = controller.name().replaceFirst("^player[.]", "");
+            this.firstPerson = firstPerson;
+            slot = firstPerson ? controller.name().substring("fp.arm.".length())
+                    : controller.name().replaceFirst("^player[.]", "");
         }
         void reset() { state = previous = null; }
+        private Clip clip(String id) { return firstPerson ? resolveFp(id) : resolve(id); }
         void advance() {
             if (work <= 0) return;
+            float step = firstPerson ? fpDt : dt;
             boolean entered = state == null;
             if (entered) {
                 age = 0;
                 state = controller.initial();
                 run(state.enter());
-            } else age += dt;
+            } else age += step;
             vm.set("q.anim_time", age);
             boolean all = true, any = false;
             for (Ref ref : state.animations()) {
                 if (--work < 0) return;
-                Clip clip = resolve(ref.name());
+                Clip clip = clip(ref.name());
                 if (clip == null) continue;
                 boolean ended = clip.ended(age);
                 all &= ended;
@@ -405,30 +544,36 @@ final class Animator {
                 entered = true;
                 break;
             }
-            float from = entered ? -1 : age - dt;
+            float from = entered ? -1 : age - step;
+            float[][] targetPose = firstPerson ? armPose : pose;
             // OpenYSM uses the destination state's transition. Each branch must
             // start from the same pose, or shared bones lose part of the old pose
             // twice and momentarily bend back toward their rest angle.
             if (previous != null && age < state.blend()) {
-                if (transitionPose == null) transitionPose = new float[pose.length * 9];
-                for (int i = 0; i < pose.length; i++)
-                    System.arraycopy(pose[i], 0, transitionPose, i * 9, 9);
+                float[] scratch = firstPerson ? fpTransitionPose : transitionPose;
+                if (scratch == null) {
+                    scratch = new float[targetPose.length * 9];
+                    if (firstPerson) fpTransitionPose = scratch;
+                    else transitionPose = scratch;
+                }
+                for (int i = 0; i < targetPose.length; i++)
+                    System.arraycopy(targetPose[i], 0, scratch, i * 9, 9);
                 references(previous, oldAge, oldAge);
                 // Save the outgoing pose and restore the lower-priority layers.
                 int at = 0;
-                for (float[] joint : pose) {
+                for (float[] joint : targetPose) {
                     for (int k = 0; k < 9; k++) {
                         float value = joint[k];
-                        joint[k] = transitionPose[at];
-                        transitionPose[at++] = value;
+                        joint[k] = scratch[at];
+                        scratch[at++] = value;
                     }
                 }
                 references(state, age, from);
                 float mix = age / state.blend();
                 at = 0;
-                for (float[] joint : pose) {
+                for (float[] joint : targetPose) {
                     for (int k = 0; k < 9; k++) {
-                        float start = transitionPose[at++];
+                        float start = scratch[at++];
                         if (start != joint[k]) joint[k] = start * (1 - mix) + joint[k] * mix;
                     }
                 }
@@ -438,11 +583,14 @@ final class Animator {
             }
         }
         void references(State state, float age, float prev) {
+            float[][] targetPose = firstPerson ? armPose : pose;
+            boolean[] targetRotated = firstPerson ? armRotated : rotated;
+            boolean[] targetHidden = firstPerson ? armHidden : hidden;
             for (var ref : state.animations()) {
                 if (--work < 0) return;
                 vm.set("q.anim_time", age);
                 float condition = vm.eval(ref.condition(), 1);
-                if (condition > 0) layer(resolve(ref.name()), age, prev, condition);
+                if (condition > 0) layer(clip(ref.name()), age, prev, condition, false, targetPose, targetRotated, targetHidden);
             }
         }
     }
@@ -462,6 +610,11 @@ final class Animator {
     }
 
     private void layer(Clip clip, float age, float previous, float factor, boolean additiveRotation) {
+        layer(clip, age, previous, factor, additiveRotation, pose, rotated, hidden);
+    }
+
+    private void layer(Clip clip, float age, float previous, float factor, boolean additiveRotation,
+                       float[][] targetPose, boolean[] targetRotated, boolean[] targetHidden) {
         if (clip == null || !clip.usable() || work <= 0) return;
         float time = clip.local(age);
         if (clip.events().length > 0 && previous < age) {
@@ -479,13 +632,13 @@ final class Animator {
         for (Track track : clip.tracks()) {
             if (--work < 0) return;
             int i = track.joint();
-            if (i < 0) continue;
+            if (i < 0 || i >= targetPose.length) continue;
             if (track.rotation().length > 0) {
-                channel(pose[i], 0, track.rotation(), time, weight, additiveRotation);
-                rotated[i] = true;
+                channel(targetPose[i], 0, track.rotation(), time, weight, additiveRotation);
+                targetRotated[i] = true;
             }
-            if (track.position().length > 0) channel(pose[i], 3, track.position(), time, weight, false);
-            if (track.scale().length > 0 && !hidden[i]) channel(pose[i], 6, track.scale(), time, weight, false);
+            if (track.position().length > 0) channel(targetPose[i], 3, track.position(), time, weight, false);
+            if (track.scale().length > 0 && !targetHidden[i]) channel(targetPose[i], 6, track.scale(), time, weight, false);
         }
     }
 

@@ -1,5 +1,8 @@
 package rip.ysm.client26;
 
+import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel.RawAnimation;
+import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel.RawBone;
+import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel.RawBoneAnimation;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
@@ -14,13 +17,22 @@ import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.resources.Identifier;
+import net.minecraft.tags.TagKey;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.client.event.RenderArmEvent;
+import net.neoforged.neoforge.client.event.RenderHandEvent;
 import net.neoforged.neoforge.client.event.RenderPlayerEvent;
 import org.joml.Matrix4f;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.core.component.DataComponents;
@@ -31,15 +43,24 @@ import net.neoforged.neoforge.common.NeoForge;
 import rip.ysm.sync26.ModelState;
 
 final class Avatar {
+    private static final int PART_LEFT = 1, PART_RIGHT = 2, PART_BACKGROUND = 3;
+    private static final EquipmentSlot[] ARMOR_SLOTS = {
+            EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET
+    };
+    private static final String[] ARMOR_NAMES = {"head", "chest", "legs", "feet"};
+
     private final ModelPack pack;
     private final Animator animator;
     private final Identifier texture;
     private final boolean translucent;
-    private final Matrix4f[] transforms;
-    private final boolean[] visible;
-    private final boolean[] glow;
+    private final Matrix4f[] transforms, armTransforms;
+    private final boolean[] visible, armVisible;
+    private final boolean[] glow, armGlow;
+    private final int[] armParts, mainArmParts;
     private final String[] names;
     private final boolean[] leftLocators, rightLocators;
+    private final boolean hasLeftArm, hasRightArm, hasBackground;
+    private final int fallbackLeftArm, fallbackRightArm;
     private boolean hasHandLocators;
     private float crouchDrop;
     private int lastUpdate = -1;
@@ -61,20 +82,68 @@ final class Avatar {
         rightLocators = new boolean[transforms.length];
         glow = new boolean[transforms.length];
         names = new String[transforms.length];
+        mainArmParts = new int[transforms.length];
+        int leftRoot = -1, rightRoot = -1;
         for (int i = 0; i < transforms.length; i++) {
             transforms[i] = new Matrix4f();
-            String name = pack.joints().get(i).bone().name;
+            var joint = pack.joints().get(i);
+            String name = joint.bone().name;
             glow[i] = name.startsWith("ysmGlow");
-            names[i] = pack.joints().get(i).role().toLowerCase(Locale.ROOT).replace("_", "");
+            names[i] = joint.role().toLowerCase(Locale.ROOT).replace("_", "");
             leftLocators[i] = names[i].startsWith("lefthandlocator");
             rightLocators[i] = names[i].startsWith("righthandlocator");
             hasHandLocators |= leftLocators[i] || rightLocators[i];
+            if (leftLocators[i] || rightLocators[i]) {
+                mainArmParts[i] = -1;
+            } else if (names[i].equals("leftarm")) {
+                mainArmParts[i] = PART_LEFT;
+                if (leftRoot < 0) leftRoot = i;
+            } else if (names[i].equals("rightarm")) {
+                mainArmParts[i] = PART_RIGHT;
+                if (rightRoot < 0) rightRoot = i;
+            } else if (joint.parent() >= 0) {
+                mainArmParts[i] = mainArmParts[joint.parent()];
+            }
             if (names[i].equals("leftleg")) {
                 // The hips lower as the two leg segments fold. Keep the feet near the ground.
-                crouchDrop = Math.max(0, pack.joints().get(i).bone().pivot[1]) * .095f / 16;
+                crouchDrop = Math.max(0, joint.bone().pivot[1]) * .095f / 16;
             }
         }
+        fallbackLeftArm = leftRoot;
+        fallbackRightArm = rightRoot;
+
+        var armJoints = pack.armJoints();
+        armTransforms = new Matrix4f[armJoints.size()];
+        armVisible = new boolean[armJoints.size()];
+        armGlow = new boolean[armJoints.size()];
+        armParts = new int[armJoints.size()];
+        boolean left = false, right = false, bg = false;
+        for (int i = 0; i < armJoints.size(); i++) {
+            armTransforms[i] = new Matrix4f();
+            var joint = armJoints.get(i);
+            String boneName = joint.bone().name;
+            armGlow[i] = boneName.startsWith("ysmGlow");
+            String role = joint.role().toLowerCase(Locale.ROOT).replace("_", "");
+            String raw = boneName.toLowerCase(Locale.ROOT).replace("_", "");
+            int part;
+            if (role.equals("leftarm") || raw.equals("leftarm")) part = PART_LEFT;
+            else if (role.equals("rightarm") || raw.equals("rightarm")) part = PART_RIGHT;
+            else if (role.equals("background") || raw.equals("background")) part = PART_BACKGROUND;
+            else part = joint.parent() >= 0 ? armParts[joint.parent()] : 0;
+            armParts[i] = part;
+            if (!joint.faces().isEmpty()) {
+                if (part == PART_LEFT) left = true;
+                else if (part == PART_RIGHT) right = true;
+                else if (part == PART_BACKGROUND) bg = true;
+            }
+        }
+        hasLeftArm = left;
+        hasRightArm = right;
+        hasBackground = bg;
     }
+
+    boolean hasDedicatedArm() { return hasLeftArm || hasRightArm; }
+    boolean hasFirstPersonBackground() { return hasBackground && pack.firstPersonArm(); }
 
     String textureName(int slot) {
         var set = pack.animations();
@@ -190,6 +259,25 @@ final class Avatar {
         vm.set("ysm.has_boots", player.getItemBySlot(EquipmentSlot.FEET).isEmpty() ? 0 : 1);
         long offset = Math.abs(player.getUUID().getLeastSignificantBits() % 10);
         vm.set("ysm.is_close_eyes", (s.ageInTicks + offset) % 90 > 85 ? 1 : 0);
+        boolean isSelf = player == Minecraft.getInstance().player;
+        int cameraType = isSelf ? Minecraft.getInstance().options.getCameraType().ordinal() : 1;
+        vm.set("ysm.person_view", cameraType);
+        vm.set("q.is_first_person", isSelf && cameraType == 0 ? 1 : 0);
+        vm.set("ysm.first_person_mod_hide", 0);
+        var swing = s.currentSwing != null ? s.currentSwing : player.getCurrentSwing();
+        float swingAnim = s.swingAnimation > 0 ? s.swingAnimation : player.getSwingAnimation(partial);
+        vm.set("ysm.swinging", player.isSwinging() || swingAnim > 0 ? 1 : 0);
+        vm.set("ysm.swing_time", swing != null ? swingAnim * swing.durationTicks() : 0);
+        vm.set("ysm.swinging_arm", swing != null && swing.hand() == net.minecraft.world.InteractionHand.OFF_HAND ? 1 : 0);
+        vm.set("ysm.attack_time", swingAnim);
+        vm.set("ysm.hurt_time", player.hurtTime);
+        vm.set("ysm.armor_value", player.getArmorValue());
+        vm.set("ysm.xxa", player.xxa);
+        vm.set("ysm.yya", player.yya);
+        vm.set("ysm.zza", player.zza);
+        vm.set("ysm.is_passenger", s.isPassenger ? 1 : 0);
+        vm.set("ysm.is_sneak", grounded && s.isCrouching ? 1 : 0);
+        vm.set("ctrl.playing_extra_animation", animator.playing().isEmpty() ? 0 : 1);
         String clip;
         if (s.isPassenger) clip = "sit";
         else if (player.getAbilities().flying) clip = "fly";
@@ -199,6 +287,231 @@ final class Avatar {
         else if (!simpleCrouch && s.isCrouching) clip = s.walkAnimationSpeed > .04f ? "sneak" : "sneaking";
         else clip = s.walkAnimationSpeed > .04f ? (player.isSprinting() ? "run" : "walk") : "idle";
         animator.animate(clip, main, off, s.swingAnimation > 0, s.isUsingItem);
+    }
+
+    private boolean skipFirstPerson(AvatarRenderState s, AbstractClientPlayer player) {
+        return !pack.firstPersonArm() || s == null || s.id != player.getId()
+                || s.isInvisible || s.isSpectator || s.deathTime > 0 || s.hasPose(Pose.SLEEPING);
+    }
+
+    private void updateFirstPersonPose(AvatarRenderState s, AbstractClientPlayer player) {
+        if (animator != null) {
+            update(s, player, pack.simpleCrouch() && s.isCrouching && !s.isPassenger);
+            if (!pack.armJoints().isEmpty() && animator.beginFirstPerson(s.ageInTicks / 20f)) {
+                ItemStack[] stacks = new ItemStack[4];
+                String[] ids = new String[4];
+                for (int i = 0; i < 4; i++) {
+                    stacks[i] = player.getItemBySlot(ARMOR_SLOTS[i]);
+                    ids[i] = stacks[i].isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(stacks[i].getItem()).toString();
+                }
+                animator.animateFirstPerson(ids, (slot, tag) -> {
+                    Identifier id = Identifier.tryParse(tag);
+                    return id != null && !stacks[slot].isEmpty()
+                            && stacks[slot].is(TagKey.create(Registries.ITEM, id));
+                });
+            }
+        }
+        var armJoints = pack.armJoints();
+        if (armJoints.isEmpty()) return;
+        List<RawAnimation> fallbackClips = null;
+        float seconds = s.ageInTicks / 20f;
+        if (animator == null && !pack.fpArmClips().isEmpty()) {
+            fallbackClips = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                RawAnimation clip = pack.fpArmClips().get("parallel" + i);
+                if (clip != null) fallbackClips.add(clip);
+            }
+            for (int i = 0; i < 4; i++) {
+                ItemStack stack = player.getItemBySlot(ARMOR_SLOTS[i]);
+                if (stack.isEmpty()) continue;
+                String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                RawAnimation clip = pack.fpArmClips().get(ARMOR_NAMES[i] + "$" + itemId);
+                if (clip == null) clip = pack.fpArmClips().get(ARMOR_NAMES[i] + ":default");
+                if (clip != null) fallbackClips.add(clip);
+            }
+        }
+        for (int i = 0; i < armJoints.size(); i++) {
+            var joint = armJoints.get(i);
+            Matrix4f transform = armTransforms[i];
+            if (joint.parent() >= 0 && !armVisible[joint.parent()]) {
+                armVisible[i] = false;
+                continue;
+            }
+            if (joint.parent() < 0) transform.identity();
+            else transform.set(armTransforms[joint.parent()]);
+            if (animator != null) {
+                Motion.pose(transform, joint.bone(), animator.armPose(i), 0, 0, 0);
+            } else if (fallbackClips != null && !fallbackClips.isEmpty()) {
+                float[] frame = {0, 0, 0, 0, 0, 0, 1, 1, 1};
+                for (RawAnimation clip : fallbackClips) {
+                    RawBoneAnimation track = joint.tracks().get(clip.name);
+                    if (track == null) continue;
+                    float time = seconds;
+                    if (clip.length > 0 && Float.isFinite(clip.length))
+                        time = clip.loopMode == 1 || clip.loopMode == 2 ? time % clip.length : Math.min(time, clip.length);
+                    if (!track.rotation.isEmpty()) {
+                        frame[0] += Motion.sample(track.rotation, time, 0, 0);
+                        frame[1] += Motion.sample(track.rotation, time, 1, 0);
+                        frame[2] += Motion.sample(track.rotation, time, 2, 0);
+                    }
+                    if (!track.position.isEmpty()) {
+                        frame[3] = Motion.sample(track.position, time, 0, frame[3]);
+                        frame[4] = Motion.sample(track.position, time, 1, frame[4]);
+                        frame[5] = Motion.sample(track.position, time, 2, frame[5]);
+                    }
+                    if (!track.scale.isEmpty()) {
+                        frame[6] = Motion.sample(track.scale, time, 0, frame[6]);
+                        frame[7] = Motion.sample(track.scale, time, 1, frame[7]);
+                        frame[8] = Motion.sample(track.scale, time, 2, frame[8]);
+                    }
+                }
+                Motion.pose(transform, joint.bone(), frame, 0, 0, 0);
+            } else {
+                Motion.pose(transform, joint.bone(), (RawBoneAnimation) null, 0, 0, 0, 0);
+            }
+            armVisible[i] = Motion.drawable(transform);
+        }
+    }
+
+    private static void restTransform(Matrix4f transform, RawBone bone, boolean includeRotation, float[] frame) {
+        float sx = frame == null ? 1f : frame[6];
+        float sy = frame == null ? 1f : frame[7];
+        float sz = frame == null ? 1f : frame[8];
+        float pitch = includeRotation ? bone.rotation[0] : 0f;
+        float yaw = includeRotation ? bone.rotation[1] : 0f;
+        float roll = includeRotation ? bone.rotation[2] : 0f;
+        boolean rotate = pitch != 0 || yaw != 0 || roll != 0;
+        boolean scale = sx != 1 || sy != 1 || sz != 1;
+        if (!rotate && !scale) return;
+        float x = bone.pivot[0] / 16f, y = bone.pivot[1] / 16f, z = bone.pivot[2] / 16f;
+        transform.translate(x, y, z);
+        if (rotate) transform.rotateZYX(roll, yaw, pitch);
+        if (scale) transform.scale(sx, sy, sz);
+        transform.translate(-x, -y, -z);
+    }
+
+    void submitArm(RenderArmEvent event, AbstractClientPlayer player) {
+        AvatarRenderState s = event.getPlayerRenderState().avatarRenderState;
+        if (skipFirstPerson(s, player)) return;
+        updateFirstPersonPose(s, player);
+        int targetPart = event.getArm() == HumanoidArm.LEFT ? PART_LEFT : PART_RIGHT;
+        PoseStack stack = event.getPoseStack();
+        var nodes = event.getSubmitNodeCollector();
+        int lightCoords = event.getLightCoords();
+        var type = translucent ? RenderTypes.entityTranslucent(texture) : RenderTypes.entityCutout(texture);
+        float fpScale = pack.firstPersonScale();
+
+        var armJoints = pack.armJoints();
+        if (!armJoints.isEmpty()) {
+            if (!(targetPart == PART_LEFT ? hasLeftArm : hasRightArm)) return;
+            boolean submitted = false;
+            stack.pushPose();
+            try {
+                stack.translate(event.getArm() == HumanoidArm.LEFT ? .25f : -.25f, 1.8f, 0f);
+                stack.scale(-fpScale, -fpScale, fpScale);
+                for (int i = 0; i < armJoints.size(); i++) {
+                    if (armParts[i] != targetPart || !armVisible[i]) continue;
+                    var joint = armJoints.get(i);
+                    if (joint.faces().isEmpty()) continue;
+                    stack.pushPose();
+                    try {
+                        stack.mulPose(armTransforms[i]);
+                        int light = armGlow[i] ? LightCoordsUtil.FULL_BRIGHT : lightCoords;
+                        nodes.submitCustomGeometry(stack, type, (pose, out) -> draw(joint, pose, out, light, OverlayTexture.NO_OVERLAY));
+                        submitted = true;
+                    } finally {
+                        stack.popPose();
+                    }
+                }
+            } finally {
+                stack.popPose();
+            }
+            if (submitted) event.setCanceled(true);
+            return;
+        }
+
+        // Fallback for models / OYC v1 caches without a dedicated arm mesh: render the main arm subtree.
+        int root = targetPart == PART_LEFT ? fallbackLeftArm : fallbackRightArm;
+        if (root < 0) return;
+        var joints = pack.joints();
+        boolean submitted = false;
+        float[] pivot = joints.get(root).bone().pivot;
+        stack.pushPose();
+        try {
+            stack.translate(event.getArm() == HumanoidArm.LEFT ? 5f / 16f : -5f / 16f, 2f / 16f, 0f);
+            stack.scale(-fpScale, -fpScale, fpScale);
+            stack.translate(-pivot[0] / 16f, -pivot[1] / 16f, -pivot[2] / 16f);
+            for (int i = root; i < joints.size(); i++) {
+                if (i != root && mainArmParts[i] != targetPart) continue;
+                var joint = joints.get(i);
+                Matrix4f transform = transforms[i];
+                if (i == root) {
+                    transform.identity();
+                } else {
+                    if (!visible[joint.parent()]) {
+                        visible[i] = false;
+                        continue;
+                    }
+                    transform.set(transforms[joint.parent()]);
+                }
+                restTransform(transform, joint.bone(), i != root, animator == null ? null : animator.pose(i));
+                visible[i] = Motion.drawable(transform);
+                if (!visible[i] || joint.faces().isEmpty()) continue;
+                stack.pushPose();
+                try {
+                    stack.mulPose(transform);
+                    int light = glow[i] ? LightCoordsUtil.FULL_BRIGHT : lightCoords;
+                    nodes.submitCustomGeometry(stack, type, (pose, out) -> draw(joint, pose, out, light, OverlayTexture.NO_OVERLAY));
+                    submitted = true;
+                } finally {
+                    stack.popPose();
+                }
+            }
+        } finally {
+            stack.popPose();
+        }
+        if (submitted) event.setCanceled(true);
+    }
+
+    void submitFirstPersonBackground(RenderHandEvent event, AbstractClientPlayer player) {
+        AvatarRenderState s = event.getPlayerState().avatarRenderState;
+        if (skipFirstPerson(s, player) || !hasBackground) return;
+        updateFirstPersonPose(s, player);
+        PoseStack stack = event.getPoseStack();
+        var nodes = event.getSubmitNodeCollector();
+        int lightCoords = event.getPackedLight();
+        var type = translucent ? RenderTypes.entityTranslucent(texture) : RenderTypes.entityCutout(texture);
+        var armJoints = pack.armJoints();
+        stack.pushPose();
+        try {
+            if (Minecraft.getInstance().options.bobView().get()) {
+                var entity = Minecraft.getInstance().gameRenderer.gameRenderState()
+                        .levelRenderState.cameraRenderState.entityRenderState;
+                if (entity.isPlayer && entity.bob != 0) {
+                    float walk = entity.backwardsInterpolatedWalkDistance;
+                    float bob = entity.bob;
+                    stack.rotateDegrees(Axis.XP, -Math.abs(Mth.cos(walk * Mth.PI - .2f) * bob) * 5f);
+                    stack.rotateDegrees(Axis.ZP, -Mth.sin(walk * Mth.PI) * bob * 3f);
+                    stack.translate(-Mth.sin(walk * Mth.PI) * bob * .5f, Math.abs(Mth.cos(walk * Mth.PI) * bob), 0f);
+                }
+            }
+            stack.translate(0f, -1.5f, 0f);
+            for (int i = 0; i < armJoints.size(); i++) {
+                if (armParts[i] != PART_BACKGROUND || !armVisible[i]) continue;
+                var joint = armJoints.get(i);
+                if (joint.faces().isEmpty()) continue;
+                stack.pushPose();
+                try {
+                    stack.mulPose(armTransforms[i]);
+                    int light = armGlow[i] ? LightCoordsUtil.FULL_BRIGHT : lightCoords;
+                    nodes.submitCustomGeometry(stack, type, (pose, out) -> draw(joint, pose, out, light, OverlayTexture.NO_OVERLAY));
+                } finally {
+                    stack.popPose();
+                }
+            }
+        } finally {
+            stack.popPose();
+        }
     }
 
     private void heldItem(int index, ItemStackRenderState item, PoseStack stack, SubmitNodeCollector nodes,
