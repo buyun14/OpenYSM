@@ -10,9 +10,10 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.*;
 
-/** OYA v1. Keep the OYC v1 geometry cache usable by older clients. */
+/** OYA v1/v2. Keep the OYC geometry cache usable by older clients. */
 final class AnimWriter {
     static final int MAGIC = 0x4f594101;
+    static final int MAGIC_V2 = 0x4f594102;
     private final DataOutputStream out;
     private final ProgramWriter programs = new ProgramWriter();
     private int tracks, keys, events, states, lastProgram;
@@ -23,14 +24,16 @@ final class AnimWriter {
 
     void write(ModelFileView model, FileChunkDataSource chunks, ModelDataProto data, String key,
                List<String> textures) throws IOException {
-        out.writeInt(MAGIC);
-        out.writeUTF(key);
-
         var files = data.animationFiles();
         int main = files.containsKey("main") ? files.get("main").animations().size() : 0;
         int extra = files.containsKey("extra") ? files.get("extra").animations().size() : 0;
         int arm = files.containsKey("arm") ? files.get("arm").animations().size() : 0;
-        count(main + extra + arm, 4096, "clips");
+        var fpFile = files.containsKey("fp_arm") ? files.get("fp_arm") : files.get("fp.arm");
+        int fpArm = fpFile == null ? 0 : fpFile.animations().size();
+        out.writeInt(fpArm > 0 ? MAGIC_V2 : MAGIC);
+        out.writeUTF(key);
+
+        count(main + extra + arm + fpArm, 4096, "clips");
         Set<String> actions = new HashSet<>();
         for (String file : List.of("main", "arm", "extra")) {
             if (!files.containsKey(file)) continue;
@@ -38,6 +41,9 @@ final class AnimWriter {
                 if (file.equals("extra")) actions.add(animation.name());
                 clip(file, animation);
             }
+        }
+        if (fpFile != null) {
+            for (var animation : fpFile.animations()) clip("fp_arm", animation);
         }
 
         var controllers = data.animationControllers();
@@ -77,7 +83,7 @@ final class AnimWriter {
         count(textures.size(), 64, "texture names");
         for (var texture : textures) text(texture);
         programs.write(out);
-        System.out.printf("  arm=%d%n", arm);
+        System.out.printf("  arm=%d fp_arm=%d%n", arm, fpArm);
         System.out.printf("  OYA main=%d extra=%d tracks=%d keys=%d events=%d controllers=%d states=%d"
                         + " menu=%d functions=%d forms=%d programs=%d%n",
                 main, extra, tracks, keys, events, controllerCount, states, menu.size(), functions, forms, lastProgram);

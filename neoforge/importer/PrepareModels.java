@@ -27,6 +27,7 @@ import java.util.zip.GZIPOutputStream;
 public final class PrepareModels {
     private static final Set<String> CLIPS = Set.of("idle", "walk", "run", "sneak", "sneaking", "sit");
     private static final int OYC_V1 = 0x4f594301;
+    private static final int OYC_V2 = 0x4f594302;
 
     public static void main(String[] args) throws Exception {
         Path input = Path.of(args[0]).toRealPath(), output = Path.of(args[1]).toRealPath();
@@ -68,13 +69,16 @@ public final class PrepareModels {
     // Verify the version, source binding and gzip checksum. Compare only the render data,
     // since a .ysm and its .mxc backup have different source hashes.
     private static String payloadHash(Path cache, String key) throws Exception {
-        return payloadHash(cache, key, OYC_V1);
+        return payloadHash(cache, key, OYC_V1, OYC_V2);
     }
 
-    private static String payloadHash(Path cache, String key, int magic) throws Exception {
+    private static String payloadHash(Path cache, String key, int... magics) throws Exception {
         try (var raw = Files.newInputStream(cache);
              var in = new DataInputStream(new GZIPInputStream(raw, 65536))) {
-            if (in.readInt() != magic || !key.equals(in.readUTF()))
+            int magic = in.readInt();
+            boolean ok = false;
+            for (int allowed : magics) if (magic == allowed) ok = true;
+            if (!ok || !key.equals(in.readUTF()))
                 throw new IOException("Incompatible cache, use a fresh output folder: " + cache);
             return hash(in);
         }
@@ -123,7 +127,7 @@ public final class PrepareModels {
         boolean hasAnimations = existing(animations);
         if (hasAnimations) {
             if (previous == null) throw new IOException("Unpaired animation cache: " + animations);
-            payloadHash(animations, key, AnimWriter.MAGIC);
+            payloadHash(animations, key, AnimWriter.MAGIC, AnimWriter.MAGIC_V2);
         }
         boolean archived = legacy && existing(backup);
         if (archived && (!copied || previous == null))
@@ -211,19 +215,13 @@ public final class PrepareModels {
         return value;
     }
 
-    private static List<String> writeCache(FileChunkDataSource source, ModelFileView model, ModelDataProto data,
-                                           String key, DataOutputStream out) throws Exception {
-        var player = model.getPlayer();
-        var geo = GeoModelProto.parseFrom(ProtoSource.newInstance(data.geoModels().get("main")));
+    private static int[] writeGeometry(GeoModelProto geo, DataOutputStream out, boolean allowEmpty) throws IOException {
+        if (geo == null) {
+            if (!allowEmpty) throw new IOException("Missing main geometry");
+            out.writeInt(0);
+            return new int[]{0, 0};
+        }
         var cubes = CubesProto.parseFrom(ProtoSource.newInstance(geo.cubes())).cubesLegacy();
-        var settings = model.getMetadata().getPlayerSettings();
-        if (!(settings.widthScale() > 0 && settings.widthScale() <= 16
-                && settings.heightScale() > 0 && settings.heightScale() <= 16))
-            throw new IOException("Invalid player scale");
-        out.writeInt(OYC_V1);
-        out.writeUTF(key);
-        out.writeFloat(settings.widthScale());
-        out.writeFloat(settings.heightScale());
         out.writeInt(count(geo.bones().size(), 8192, "bones"));
         Map<String, String> parents = new HashMap<>();
         int first = 0, faces = 0;
@@ -254,7 +252,7 @@ public final class PrepareModels {
             }
         }
         if (first != cubes.size()) throw new IOException("Unexpected cube count");
-        if (faces == 0) throw new IOException("No drawable geometry");
+        if (faces == 0 && !allowEmpty) throw new IOException("No drawable geometry");
         Set<String> checked = new HashSet<>();
         for (String name : parents.keySet()) {
             Set<String> chain = new HashSet<>();
@@ -264,6 +262,22 @@ public final class PrepareModels {
             }
             checked.addAll(chain);
         }
+        return new int[]{geo.bones().size(), faces};
+    }
+
+    private static List<String> writeCache(FileChunkDataSource source, ModelFileView model, ModelDataProto data,
+                                           String key, DataOutputStream out) throws Exception {
+        var player = model.getPlayer();
+        var geo = GeoModelProto.parseFrom(ProtoSource.newInstance(data.geoModels().get("main")));
+        var settings = model.getMetadata().getPlayerSettings();
+        if (!(settings.widthScale() > 0 && settings.widthScale() <= 16
+                && settings.heightScale() > 0 && settings.heightScale() <= 16))
+            throw new IOException("Invalid player scale");
+        out.writeInt(OYC_V2);
+        out.writeUTF(key);
+        out.writeFloat(settings.widthScale());
+        out.writeFloat(settings.heightScale());
+        int[] stats = writeGeometry(geo, out, false);
         var main = data.animationFiles().get("main");
         List<AnimationProto> animations = main == null ? List.of() : main.animations().stream()
                 .filter(a -> CLIPS.contains(a.name()) && !a.boneAnimations().isEmpty()).toList();
@@ -318,7 +332,11 @@ public final class PrepareModels {
                 }
             }
         }
-        System.out.printf("bones=%d faces=%d tracks=%d textures=%s%n", geo.bones().size(), faces, animations.size(), names);
+        var armBytes = data.geoModels().get("arm");
+        var armGeo = armBytes == null ? null : GeoModelProto.parseFrom(ProtoSource.newInstance(armBytes));
+        int[] armStats = writeGeometry(armGeo, out, true);
+        System.out.printf("bones=%d faces=%d armBones=%d armFaces=%d tracks=%d textures=%s%n",
+                stats[0], stats[1], armStats[0], armStats[1], animations.size(), names);
         return names;
     }
 
