@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- 接入第一人称自定义手臂与动画管线，打包内置 default 模型的 `arm.json` 和 `fp.arm.animation.json`。
+- 支持 `.oyc` v2（附加专用 `arm` 模型）与 `.oya` v2（附加 `fp_arm` 动画组、`fp.arm.*` 控制器、`parallel0..7` 叠加与盔甲槽位动画），并保持旧版 v1 缓存兼容。
+- 无专用手臂模型的旧 `.oyc` v1 缓存和目录/ZIP 模型可自动回退渲染主模型 `LeftArm` / `RightArm` 子树。
+- 支持第一人称 `Background` 骨骼渲染（挂接 `RenderHandEvent` 与 `RenderFrameEvent.Pre` 并抵消视角摇晃）。
+- 补充 `ysm.person_view`、`q.is_first_person`、`ysm.swinging`、`ysm.swing_time`、`ysm.swinging_arm`、`ysm.attack_time` 等第一人称与挥手相关 Molang 查询，且第一人称下持续推进主动画时间线。
+- 新增 `/openysm hand [on|off]` 命令、Alt + Y 模型页“第一人称手”开关（持久化到 `openysm-26.json`），以及单模型显示配置 `firstPersonArm`、`firstPersonScale`。
+
 ## 2.6.6.6-alpha.5+mc26.3
 
 ### Added

@@ -16,6 +16,7 @@
 | /openysm use 示例.zip | 加载文件，名称包含空格时直接输入完整名称 |
 | /openysm texture 2 | 切换到第 2 张贴图，序号从 1 开始 |
 | /openysm texture skin_pink | 按原名切换贴图，可用 Tab 补全 |
+| /openysm hand [on\|off] | 查看或开关第一人称自定义手臂（默认开启，写入本地配置） |
 | /openysm actions | 查看当前模型的动作与设置编号 |
 | /openysm play 动作名 | 播放额外动作，支持原始 ID 或唯一的菜单标题 |
 | /openysm stop | 停止额外动作，保留当前形态变量与设置 |
@@ -57,7 +58,7 @@ python importer/prepare.py --input "<模型目录>" --output "<独立输出目�
 - 只处理输入目录第一层的 .ysm 和 .mxc。对旧版 .ysm 调用官方导入 API，在 mxc 目录另存迁移副本。编辑器源工程、作者原始图层无法由此恢复。
 - 导入后将输出的 config 合并到实例，保留 mxc 作为备份。已有同名不同内容时工具会报错，请换用空目录。重复运行会跳过已经准备好的文件。用 alpha.2 备份目录的副本作为输出，并用原 .ysm 作为输入，可在原件和缓存匹配时补充 .oya。
 - 若重新以 mxc 目录为输入，请另选输出位置。MXC 有自己的哈希和缓存。若 mxc 旁保留了原 config，渲染数据一致时工具会沿用对应显示配置。
-- 可选的 compiled 目录内同名 JSON 仅影响本地显示。无 .oya 时用 hidden 隐藏骨骼及子树。有 .oya 时由动画轨道决定可见性，可用 animationHidden 强制隐藏。aliases 映射非标准骨名，scale 是额外倍率，范围为大于 0 且不超过 4。initialVariables 在载入和重置后应用，actionVariables 在播放指定 ID 前应用。只接受 v. 和 r. 开头的数值变量。下方只展示格式，实际骨名取决于模型。修改后用 /openysm reload 生效。
+- 可选的 compiled 目录内同名 JSON 仅影响本地显示。无 .oya 时用 hidden 隐藏骨骼及子树。有 .oya 时由动画轨道决定可见性，可用 animationHidden 强制隐藏。aliases 映射非标准骨名，scale 是额外倍率，范围为大于 0 且不超过 4。firstPersonArm 控制单模型是否启用第一人称手臂（默认 true），firstPersonScale 调整第一人称手臂额外比例（范围大于 0 且不超过 4，默认 1.0）。initialVariables 在载入和重置后应用，actionVariables 在播放指定 ID 前应用。只接受 v. 和 r. 开头的数值变量。下方只展示格式，实际骨名取决于模型。修改后用 /openysm reload 生效。
 
 frontCamera 按动作 ID 设置第三人称正面镜头距离，范围为 4 到 16 格。只在播放对应动作时拉远，仍受地形遮挡限制。移除该项可恢复普通镜头。
 
@@ -74,6 +75,8 @@ frontCamera 按动作 ID 设置第三人称正面镜头距离，范围为 4 到 
   "frontCamera": {"extra1": 7},
   "aliases": {"LeftArm2": "LeftArm"},
   "scale": 1.0,
+  "firstPersonArm": true,
+  "firstPersonScale": 1.0,
   "patchTextures": [2, 3],
   "simpleCrouch": true
 }
@@ -84,7 +87,8 @@ frontCamera 按动作 ID 设置第三人称正面镜头距离，范围为 4 到 
 - 支持 files.player.model.main、files.player.texture、可选 files.player.animation.main。模型采用 Bedrock 的 minecraft:geometry 和骨骼立方体，贴图为最大 4096 × 4096 的 PNG。1.20.1 及 26.3 代码共用 BedrockParser 和 RawYsmModel。
 - 支持数值关键帧的位移、旋转、缩放，基础动作包括 idle、walk、run、sneak、sneaking、sit。手持物优先挂载在左右手定位点。特殊动作、发光、隐身等情况下回落到原版。装备层、特殊物品姿势和非标准骨骼可能显示不准确。
 - 游戏内不运行官方原生库。离线工具用官方公开接口将 main、arm、extra 和控制器数据写入 .oya。运行时按 OpenYSM 的并行预处理、移动、持物、额外动作、并行动画与装备次序逐层求值。旧式 parallel0 至 parallel7 的旋转会叠加到已有姿势上，位移和缩放仍按权重混合。有状态机接管的槽位按控制器规则求值，跨状态时采用目标状态指定的过渡时长。支持循环、保持、单次播放、状态条件、进出指令、线性过渡和部分骨骼插值。支持部分持物、挥动和使用动画，可读取当前骨骼的旋转、位移和缩放。
-- 本地 Molang 支持有限的数学、赋值、条件、循环、字符串比较、角色查询和一阶/二阶运动。每帧有求值预算。未覆盖的查询或程序使用缺省值。用户自定义函数、跨实体上下文、完整物理、音频、独立粒子系统、专用运镜、第一人称手臂和第三方模组联动尚未接入。超出视野的特效可尝试调整游戏视场角。部分技能的显示时序、表情、持物位置可能与原版不同。
+- 支持第一人称自定义手臂、Background 背景骨骼和 `fp_arm` / `fp.arm.*` 动画控制器（旧式 `parallel0`–`parallel7` 叠加与盔甲槽位动画）。旧版 `.oyc` v1 缓存可直接回退渲染主模型手臂子树，重新导入可生成包含专用 `arm` 模型与 `fp_arm` 动画的 `.oyc`/`.oya` v2 缓存。
+- 本地 Molang 支持有限的数学、赋值、条件、循环、字符串比较、角色查询、第一人称/挥手查询和一阶/二阶运动。每帧有求值预算。未覆盖的查询或程序使用缺省值。用户自定义函数、跨实体上下文、完整物理、音频、独立粒子系统、专用运镜和第三方模组联动尚未接入。超出视野的特效可尝试调整游戏视场角。部分技能的显示时序、表情、持物位置可能与原版不同。
 
 ## 开发
 
