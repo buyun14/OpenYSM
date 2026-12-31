@@ -32,6 +32,7 @@ if (providers.gradleProperty('instance').isPresent()) {
         mods {
             yes_steve_model { sourceSet(sourceSets.main) }
         }
+        addModdingDependenciesTo(sourceSets.test)
     }
     tasks.named('downloadAssets') {
         javaExecutable.set(new File(System.getProperty('java.home'), 'bin/java' +
