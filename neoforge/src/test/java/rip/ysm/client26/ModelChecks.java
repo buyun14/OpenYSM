@@ -30,11 +30,21 @@ public final class ModelChecks {
                 """);
         var profile = CompiledModel.Profile.read(file);
         check(profile.scale() == .75f);
+        check(profile.firstPersonArm() && profile.firstPersonScale() == 1f);
         check(profile.simpleCrouch() && !CompiledModel.Profile.DEFAULT.simpleCrouch());
         check(Math.abs(Motion.crouchPitch("upbody") + Motion.crouchPitch("head")) < 1e-6);
         check(Math.abs(Motion.crouchPitch("rightleg") + Motion.crouchPitch("rightlowerleg")
                 + Motion.crouchPitch("rightfoot")) < 1e-6);
         check(profile.patchTextures().equals(Set.of(2, 3)));
+        Files.writeString(file, "{\"firstPersonArm\":false,\"firstPersonScale\":1.25}");
+        var fpProfile = CompiledModel.Profile.read(file);
+        check(!fpProfile.firstPersonArm() && fpProfile.firstPersonScale() == 1.25f);
+        Files.writeString(file, "{\"firstPersonScale\":0}");
+        rejected(() -> CompiledModel.Profile.read(file));
+        Files.writeString(file, "{\"firstPersonScale\":-1}");
+        rejected(() -> CompiledModel.Profile.read(file));
+        Files.writeString(file, "{\"firstPersonScale\":5}");
+        rejected(() -> CompiledModel.Profile.read(file));
         var geo = new RawGeometry();
         for (String name : List.of("prop", "arm2", "stand")) {
             var bone = new RawBone();
@@ -84,7 +94,7 @@ public final class ModelChecks {
         }
         var set = AnimationSet.read(empty, "test", original.joints(), CompiledModel.Profile.DEFAULT);
         var pack = new ModelPack(original.joints(), original.width(), original.height(), Map.of(),
-                original.png(), null, 1, 1, false, set);
+                original.png(), null, 1, 1, false, set, List.of(), Map.of(), true, 1f);
         set.main.put("pre_parallel0", layer("pre_parallel0", 70, 1));
         set.main.put("idle", layer("idle", 10, 1));
         set.arm.put("hold_mainhand:sword", layer("hold_mainhand:sword", 20, 1));
@@ -122,6 +132,150 @@ public final class ModelChecks {
         frame(a, pack, .375f, "sneaking");
         check(a.pose(0)[0] == 20 && a.pose(0)[3] == 20);
         System.out.println("Layer checks passed: held item, legacy parallel rotation and controller blending.");
+    }
+
+    private static void writeBone(DataOutputStream out, String name, String parent) throws IOException {
+        out.writeUTF(name);
+        out.writeUTF(parent);
+        for (int i = 0; i < 6; i++) out.writeFloat(0f);
+        out.writeInt(1); // one face
+        out.writeFloat(0f); out.writeFloat(0f); out.writeFloat(1f);
+        for (int v = 0; v < 4; v++) {
+            out.writeFloat(v == 1 || v == 2 ? 1f : 0f);
+            out.writeFloat(v >= 2 ? 1f : 0f);
+            out.writeFloat(0f);
+            out.writeFloat(0f);
+            out.writeFloat(0f);
+        }
+    }
+
+    private static void writeOyc(Path file, int magic, String key, byte[] png, List<String> armBones) throws IOException {
+        try (var out = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(file)))) {
+            out.writeInt(magic);
+            out.writeUTF(key);
+            out.writeFloat(1f); out.writeFloat(1f);
+            out.writeInt(1);
+            writeBone(out, "Root", "");
+            out.writeInt(0); // clips
+            out.writeInt(1); // textures
+            out.writeInt(png.length);
+            out.write(png);
+            if (magic == 0x4f594302) {
+                out.writeInt(armBones.size());
+                for (String name : armBones) writeBone(out, name, "");
+            }
+        }
+    }
+
+    private static void writeConstClip(DataOutputStream out, String group, String id, String bone, float rx) throws IOException {
+        out.writeUTF(group);
+        out.writeUTF(id);
+        out.writeFloat(1f);
+        out.writeInt(1); // loop
+        out.writeFloat(1f); out.writeInt(0); // weight
+        out.writeInt(1); // tracks
+        out.writeUTF(bone);
+        out.writeInt(1); // rotation keys
+        out.writeFloat(0f); out.writeInt(0); out.writeBoolean(false);
+        out.writeFloat(rx); out.writeInt(0);
+        out.writeFloat(0f); out.writeInt(0);
+        out.writeFloat(0f); out.writeInt(0);
+        out.writeInt(0); // position keys
+        out.writeInt(0); // scale keys
+        out.writeInt(0); // events
+    }
+
+    private static void checkFirstPerson(Path root, ModelPack red) throws Exception {
+        check(red.armJoints().size() == 6);
+        for (int i = 0; i < red.armJoints().size(); i++) check(red.armJoints().get(i).parent() < i);
+        check(red.armJoints().stream().anyMatch(j -> j.bone().name.equals("LeftArm")));
+        check(red.armJoints().stream().anyMatch(j -> j.bone().name.equals("RightArm")));
+        check(red.fpArmClips().containsKey("parallel0"));
+
+        // OYC v1 backwards compatibility and OYC v2 arm mesh round trip.
+        Path custom = Files.createDirectories(root.resolve("fp-cache/custom"));
+        Path compiled = Files.createDirectories(root.resolve("fp-cache/compiled"));
+        Path v1Model = custom.resolve("v1.ysm");
+        Files.write(v1Model, new byte[]{10, 20, 30});
+        writeOyc(compiled.resolve(CompiledModel.contentKey(v1Model) + ".oyc"),
+                0x4f594301, CompiledModel.contentKey(v1Model), red.png(), List.of());
+        var v1Pack = ModelPack.load(custom, "v1.ysm", 1);
+        check(v1Pack.armJoints().isEmpty());
+
+        Path v2Model = custom.resolve("v2.ysm");
+        Files.write(v2Model, new byte[]{40, 50, 60});
+        String v2Key = CompiledModel.contentKey(v2Model);
+        writeOyc(compiled.resolve(v2Key + ".oyc"),
+                0x4f594302, v2Key, red.png(), List.of("LeftArm", "RightArm", "Background"));
+        var v2Pack = ModelPack.load(custom, "v2.ysm", 1);
+        check(v2Pack.armJoints().size() == 3);
+        check(v2Pack.armJoints().get(2).bone().name.equals("Background"));
+
+        // OYA v2 first-person layering, armor matching, controller isolation, and reset.
+        Path fpOya = root.resolve("fp.oya");
+        try (var out = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(fpOya)))) {
+            out.writeInt(0x4f594102);
+            out.writeUTF(v2Key);
+            out.writeInt(4); // clips
+            writeConstClip(out, "fp_arm", "parallel0", "LeftArm", 5f);
+            writeConstClip(out, "fp_arm", "chest:default", "LeftArm", 15f);
+            writeConstClip(out, "fp_arm", "chest$minecraft:diamond_chestplate", "LeftArm", 30f);
+            writeConstClip(out, "fp_arm", "sleeve_on", "LeftArm", 20f);
+            out.writeInt(1); // controllers
+            out.writeUTF("fp.arm");
+            out.writeUTF("fp.arm.misc");
+            out.writeUTF("off");
+            out.writeInt(2); // states
+            out.writeUTF("off"); out.writeFloat(0f);
+            out.writeInt(0); // anims
+            out.writeInt(1); out.writeUTF("on"); out.writeInt(1); // transition if prog #1
+            out.writeInt(0); out.writeInt(0); // enter/exit
+            out.writeUTF("on"); out.writeFloat(0f);
+            out.writeInt(1); out.writeUTF("sleeve_on"); out.writeInt(0);
+            out.writeInt(0); out.writeInt(0); out.writeInt(0);
+            for (int i = 0; i < 5; i++) out.writeInt(0); // menu, bindings, forms, init, textures
+            var code = new ByteArrayOutputStream();
+            try (var expr = new DataOutputStream(code)) {
+                expr.writeUTF("READ");
+                expr.writeUTF("r.sleeve");
+            }
+            out.writeInt(1);
+            out.writeInt(code.size());
+            code.writeTo(out);
+        }
+        var fpSet = AnimationSet.read(fpOya, v2Key, red.joints(), v2Pack.armJoints(), CompiledModel.Profile.DEFAULT);
+        var fpPack = new ModelPack(red.joints(), red.width(), red.height(), Map.of(), red.png(), null, 1, 1, false,
+                fpSet, v2Pack.armJoints(), Map.of(), true, 1f);
+        var a = new Animator(fpPack);
+        check(a.hasFirstPersonAnimation());
+        for (int tick = 0; tick < 3; tick++) {
+            check(a.beginFirstPerson(tick * .05f));
+            a.animateFirstPerson("", "", "", "");
+            check(a.armPose(0)[0] == 5f);
+        }
+        check(a.beginFirstPerson(.2f));
+        a.animateFirstPerson("", "minecraft:iron_chestplate", "", "");
+        check(a.armPose(0)[0] == 15f);
+        check(a.beginFirstPerson(.25f));
+        a.animateFirstPerson("", "minecraft:diamond_chestplate", "", "");
+        check(a.armPose(0)[0] == 30f);
+        check(a.beginFirstPerson(.3f));
+        a.animateFirstPerson("", "", "", "");
+        check(a.armPose(0)[0] == 5f);
+        a.vm.set("r.sleeve", 1f);
+        check(a.beginFirstPerson(.35f));
+        a.animateFirstPerson("", "", "", "");
+        check(a.armPose(0)[0] == 25f);
+        // Third-person evaluation must stay isolated from fp.arm.* controllers and fpParallel.
+        check(a.begin(.4f));
+        a.animate("idle", "", "", false, false);
+        check(a.pose(0)[0] == 0f);
+        a.reset();
+        check(a.vm.get("r.sleeve") == 0f);
+        check(a.beginFirstPerson(0f));
+        a.animateFirstPerson("", "", "", "");
+        check(a.armPose(0)[0] == 5f);
+        System.out.println("First-person checks passed: OYC v1/v2, OYA v2, armor priority, controller isolation and reset.");
     }
 
     private static void checkPrepared(Path dir) throws Exception {
@@ -195,6 +349,12 @@ public final class ModelChecks {
                 int tick = 0;
                 for (String move : List.of("idle", "walk", "run", "jump", "sneaking", "sit", "idle"))
                     for (int i = 0; i < 8; i++) frame(animator, main, tick++ / 20f, move);
+                if (!main.armJoints().isEmpty()) {
+                    check(animator.beginFirstPerson(tick / 20f));
+                    animator.animateFirstPerson("", "", "", "");
+                    for (int i = 0; i < main.armJoints().size(); i++)
+                        for (float v : animator.armPose(i)) check(Float.isFinite(v));
+                }
                 controllers += set.controllers.size();
             }
             for (int i = 1; i <= main.textureCount(); i++) {
@@ -241,6 +401,7 @@ public final class ModelChecks {
             var red = ModelPack.load(root, "default", 0);
             var blue = ModelPack.load(root, "default", 2);
             checkLayering(root, red);
+            checkFirstPerson(root, red);
             check(red.joints().size() == 64 && red.textureCount() == 2);
             check(!Arrays.equals(red.png(), blue.png()));
             rejected(() -> ModelPack.load(root, "default", 3));
@@ -255,7 +416,8 @@ public final class ModelChecks {
 
             Path folder = root.resolve("测试 model");
             try (var out = new ZipOutputStream(Files.newOutputStream(root.resolve("test.zip")))) {
-                for (String name : List.of("ysm.json", "models/main.json", "textures/default.png", "textures/blue.png", "animations/main.animation.json")) {
+                for (String name : List.of("ysm.json", "models/main.json", "models/arm.json", "textures/default.png",
+                        "textures/blue.png", "animations/main.animation.json", "animations/fp.arm.animation.json")) {
                     try (var in = ModelChecks.class.getResourceAsStream("/openysm/default/" + name)) {
                         byte[] bytes = Objects.requireNonNull(in).readAllBytes();
                         out.putNextEntry(new ZipEntry("nested/" + name));
@@ -270,10 +432,19 @@ public final class ModelChecks {
             var catalog = ModelCatalog.scan(root, () -> false);
             check(catalog.keys().size() == 3 && catalog.names().size() == 3);
             check(ModelCatalog.scan(root, () -> true).equals(ModelCatalog.EMPTY));
-            for (String file : List.of("测试 model", "test.zip"))
-                check(Arrays.equals(red.png(), ModelPack.load(root, file, 0).png()));
+            for (String file : List.of("测试 model", "test.zip")) {
+                var loaded = ModelPack.load(root, file, 0);
+                check(Arrays.equals(red.png(), loaded.png()));
+                check(loaded.armJoints().size() == 6 && loaded.fpArmClips().containsKey("parallel0"));
+            }
+            Files.delete(folder.resolve("models/arm.json"));
+            check(ModelPack.load(root, "测试 model", 0).armJoints().isEmpty());
             Path index = folder.resolve("ysm.json");
-            Files.writeString(index, Files.readString(index).replace("models/main.json", "../outside.json"));
+            String manifest = Files.readString(index);
+            Files.writeString(index, manifest.replace("models/arm.json", "../outside.json"));
+            rejected(() -> ModelPack.load(root, "测试 model", 0));
+            rejected(() -> ModelCatalog.key(root, "测试 model"));
+            Files.writeString(index, manifest.replace("models/main.json", "../outside.json"));
             rejected(() -> ModelPack.load(root, "测试 model", 0));
             rejected(() -> ModelCatalog.key(root, "测试 model"));
             RawGeometry cycle = new RawGeometry();
